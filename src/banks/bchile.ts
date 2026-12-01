@@ -686,12 +686,23 @@ interface ApiProductsResponse {
   productos: ApiProduct[];
 }
 
+type ApiResumenSection = { transaccionesTarjetas?: ApiTransaccionFacturada[] | null };
+
 type ApiResumenResponse = {
   existeEstadoCuenta: boolean;
-  seccionOperaciones?: {
-    transaccionesTarjetas: ApiTransaccionFacturada[];
-  };
+  seccionOperaciones?: ApiResumenSection;
+  /** Interest, taxes, fees and credits (e.g. "Intereses", "Administración"). */
+  seccionCargosImpuestosAbonos?: ApiResumenSection;
+  /** Voluntary products and services (insurance, etc.). */
+  seccionProductosServiciosVoluntarios?: ApiResumenSection;
 };
+
+// seccionComprasEnCuotas is left out on purpose: installments already come in seccionOperaciones.
+const RESUMEN_SECTIONS = [
+  "seccionOperaciones",
+  "seccionCargosImpuestosAbonos",
+  "seccionProductosServiciosVoluntarios",
+] as const;
 
 function buildBaseCardBody(card: ApiCardInfo, nombreTitular: string) {
   const mascara = card.numero.replace(/\*/g, "").length <= 4
@@ -780,7 +791,7 @@ export function cartolaMovToMovement(mov: ApiCartolaMov): BankMovement {
 function facturadoToMovement(tx: ApiTransaccionFacturada, source: MovementSource): BankMovement {
   return {
     date: normalizeDate(tx.fechaTransaccionString),
-    description: tx.descripcion.trim(),
+    description: (tx.descripcion ?? "").trim(),
     amount: tx.grupo === "pagos" ? Math.abs(tx.montoTransaccion) : -Math.abs(tx.montoTransaccion),
     balance: 0,
     source,
@@ -1127,15 +1138,36 @@ async function fetchResumenMovements(
   endpoint: "nacional" | "internacional",
   resumenBody: Record<string, unknown>,
   tag: string,
+  debugLog?: string[],
 ): Promise<BankMovement[]> {
   const movements: BankMovement[] = [];
   const resumen = await apiPost<ApiResumenResponse>(
     page, `tarjetas/estadocuenta/${endpoint}/resumen-por-fecha`, resumenBody,
   );
 
-  if (resumen.existeEstadoCuenta && resumen.seccionOperaciones?.transaccionesTarjetas) {
-    for (const tx of resumen.seccionOperaciones.transaccionesTarjetas ?? []) {
+  if (debugLog && process.env.BCHILE_DEBUG_STATEMENT) {
+    const sections = Object.entries(resumen as Record<string, unknown>)
+      .map(([k, v]) => `${k}${v && typeof v === "object" ? `{${Object.keys(v as object).join(",")}}` : ""}`);
+    debugLog.push(`    ${tag} ${endpoint} sections: ${sections.join(" ")}`);
+  }
+
+  if (!resumen.existeEstadoCuenta) return movements;
+
+  for (const section of RESUMEN_SECTIONS) {
+    for (const tx of resumen[section]?.transaccionesTarjetas ?? []) {
       if (tx.grupo === "totales") continue;
+      // Subtotal rows are not movements: some come without a date ("TOTAL TARJETA XXXX1234"),
+      // which used to throw on .trim() and drop the whole statement; others are dated
+      // ("TOTAL PAGOS A LA CUENTA", "TOTAL COMPRAS EN CUOTAS A LA CUENTA") and would double amounts.
+      if (!tx.fechaTransaccionString || /^TOTAL\s/i.test((tx.descripcion ?? "").trim())) {
+        if (debugLog && process.env.BCHILE_DEBUG_STATEMENT) {
+          debugLog.push(`    ${tag} ${section} skipped row: grupo=${tx.grupo} fecha=${tx.fechaTransaccionString} monto=${tx.montoTransaccion} "${tx.descripcion}"`);
+        }
+        continue;
+      }
+      if (debugLog && process.env.BCHILE_DEBUG_STATEMENT && section !== "seccionOperaciones") {
+        debugLog.push(`    ${tag} ${section} row: grupo=${tx.grupo} fecha=${tx.fechaTransaccionString} monto=${tx.montoTransaccion} "${tx.descripcion}"`);
+      }
       movements.push(facturadoToMovement(tx, MOVEMENT_SOURCE.credit_card_billed));
     }
   }
@@ -1251,27 +1283,40 @@ async function fetchCreditCardData(
           }
         }
 
-        const latestFecha = fechas.listaNacional?.[0]?.fechaFacturacion;
+        // BCHILE_STATEMENTS=N fetches the N most recent statements (default 1, the latest).
+        // Banco de Chile can expose different billing dates for national and international
+        // movements, so each endpoint must use its own list rather than reuse the national one.
+        const statementCount = Math.max(1, parseInt(process.env.BCHILE_STATEMENTS || "1", 10) || 1);
+        const statementSources: Array<{
+          label: string;
+          endpoint: "nacional" | "internacional";
+          dates: string[];
+        }> = [
+          {
+            label: "NAC",
+            endpoint: "nacional",
+            dates: (fechas.listaNacional ?? []).map((f) => f.fechaFacturacion).filter(Boolean).slice(0, statementCount),
+          },
+          {
+            label: "INT",
+            endpoint: "internacional",
+            dates: (fechas.listaInternacional ?? []).map((f) => f.fechaFacturacion).filter(Boolean).slice(0, statementCount),
+          },
+        ];
         const numeroCuenta = fechas.numeroCuenta;
-        if (latestFecha && numeroCuenta) {
-          try {
-            const resumenBody = { ...fechasBody, fechaFacturacion: latestFecha, numeroCuenta };
+        if (statementSources.some(({ dates }) => dates.length > 0) && numeroCuenta) {
+          for (const { label, endpoint, dates } of statementSources) {
+            for (const fechaFacturacion of dates) {
+              const resumenBody = { ...fechasBody, fechaFacturacion, numeroCuenta };
 
-            const [nacMovs, intMovs] = await Promise.allSettled([
-              fetchResumenMovements(page, "nacional", resumenBody, tag),
-              fetchResumenMovements(page, "internacional", resumenBody, tag),
-            ]);
-
-            if (nacMovs.status === "fulfilled") {
-              movements.push(...nacMovs.value);
-              debugLog.push(`    Facturados NAC: ${nacMovs.value.length} movements`);
+              try {
+                const billedMovements = await fetchResumenMovements(page, endpoint, resumenBody, tag, debugLog);
+                movements.push(...billedMovements);
+                debugLog.push(`    Facturados ${label} ${fechaFacturacion}: ${billedMovements.length} movements`);
+              } catch (err) {
+                debugLog.push(`    Could not fetch facturados ${label} ${fechaFacturacion}: ${err instanceof Error ? err.message : String(err)}`);
+              }
             }
-            if (intMovs.status === "fulfilled") {
-              movements.push(...intMovs.value);
-              debugLog.push(`    Facturados INT: ${intMovs.value.length} movements`);
-            }
-          } catch (err) {
-            debugLog.push(`    Could not fetch facturados: ${err instanceof Error ? err.message : String(err)}`);
           }
         } else if (!numeroCuenta) {
           debugLog.push("    No numeroCuenta in fechas-facturacion response (no billing history)");
